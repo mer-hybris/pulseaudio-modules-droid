@@ -48,6 +48,8 @@
 #include <pulsecore/macro.h>
 #include <pulsecore/thread.h>
 #include <pulsecore/thread-mq.h>
+#include <pulsecore/mutex.h>
+#include <pulsecore/atomic.h>
 #include <pulsecore/rtpoll.h>
 #include <pulsecore/time-smoother.h>
 #include <pulsecore/resampler.h>
@@ -68,6 +70,14 @@ struct userdata {
     pa_thread_mq thread_mq;
     pa_rtpoll *rtpoll;
 
+    /* The HAL's reads, in a thread of their own (see reader_func). */
+    pa_thread *reader;
+    pa_mutex *reader_mutex;
+    pa_cond *reader_cond;
+    pa_atomic_t reader_run;
+    bool reader_quit;
+    pa_atomic_t reader_start_count; /* changed only by the IO thread (reader_start) */
+
     pa_memchunk memchunk;
 
     size_t source_buffer_size;
@@ -83,6 +93,11 @@ struct userdata {
 };
 
 #define DEFAULT_MODULE_ID "primary"
+
+enum {
+    /* A buffer the reader thread read from the HAL, for the IO thread to post. */
+    SOURCE_MESSAGE_RECORDED = PA_SOURCE_MESSAGE_MAX,
+};
 
 #define DROID_AUDIO_SOURCE "droid.audio_source"
 #define DROID_AUDIO_SOURCE_UNDEFINED "undefined"
@@ -101,60 +116,142 @@ static void source_reconfigure(struct userdata *u,
  * as well. In this case just avoid using the stream but don't die. */
 #define assert_stream(x, action) if (!x) do { pa_log_warn("Assert " #x " failed."); action; } while(0)
 
-static int thread_read(struct userdata *u) {
+/* Called from the reader thread, with reader_mutex held: one buffer from the HAL into chunk (or
+ * silence while the stream is not valid). Returns how long to wait before the next read, in ms. */
+static unsigned long reader_read(struct userdata *u, pa_memchunk *chunk) {
     void *p;
     ssize_t readd;
-    pa_memchunk chunk;
 
-    chunk.index = 0;
-    chunk.memblock = pa_memblock_new(u->core->mempool, (size_t) u->buffer_size);
+    pa_memchunk_reset(chunk);
 
     if (!u->stream_valid) {
         /* try to resume or post silence */
         unsuspend(u);
         if (!u->stream_valid) {
-            p = pa_memblock_acquire(chunk.memblock);
-            chunk.length = pa_memblock_get_length(chunk.memblock);
-            pa_silence_memory(p, chunk.length, &u->source->sample_spec);
-            pa_source_post(u->source, &chunk);
-            pa_memblock_release(chunk.memblock);
-            goto end;
+            chunk->memblock = pa_memblock_new(u->core->mempool, (size_t) u->buffer_size);
+            chunk->length = pa_memblock_get_length(chunk->memblock);
+            p = pa_memblock_acquire(chunk->memblock);
+            pa_silence_memory(p, chunk->length, &u->source->sample_spec);
+            pa_memblock_release(chunk->memblock);
+            /* as long as the buffer would have taken to record */
+            return pa_bytes_to_usec(chunk->length, &u->source->sample_spec) / PA_USEC_PER_MSEC;
         }
     }
 
-    p = pa_memblock_acquire(chunk.memblock);
-    readd = pa_droid_stream_read(u->stream, p, pa_memblock_get_length(chunk.memblock));
-    pa_memblock_release(chunk.memblock);
+    chunk->memblock = pa_memblock_new(u->core->mempool, (size_t) u->buffer_size);
+    p = pa_memblock_acquire(chunk->memblock);
+    readd = pa_droid_stream_read(u->stream, p, pa_memblock_get_length(chunk->memblock));
+    pa_memblock_release(chunk->memblock);
 
-    if (readd < 0) {
-        pa_log("Failed to read from stream. (err %zd)", readd);
-        goto end;
+    if (readd <= 0) {
+        pa_memblock_unref(chunk->memblock);
+        pa_memchunk_reset(chunk);
+        if (readd < 0) {
+            pa_log("Failed to read from stream. (err %zd)", readd);
+            return pa_bytes_to_usec(u->buffer_size, pa_droid_stream_sample_spec(u->stream)) / PA_USEC_PER_MSEC;
+        }
+        return 0;
     }
 
-    u->timestamp += pa_bytes_to_usec(readd, &u->source->sample_spec);
+    chunk->length = readd;
+    return 0;
+}
 
-    chunk.length = readd;
+/* The HAL's read blocks until a full buffer has been recorded, and this HAL (through HIDL's message
+ * queues) records only while a read is pending, so the reads have to follow each other at once, or
+ * that much of each buffer is lost. In the IO thread they kept it busy nearly all the time, and the IO
+ * thread answers messages only between reads: a record stream's latency query waits for it in
+ * PulseAudio's main thread (pa_source_output_get_latency), so every such query held the whole server
+ * for up to one buffer, and every other client's requests waited with it. A Wine program that records
+ * and plays at once queries both streams every 10 ms, and its playback ran dry many times a second.
+ * So the reads are done here, back to back as before, and the IO thread only posts what they bring.
+ * The IO thread starts and stops this thread with the source's state; reader_mutex is held around each
+ * read, so stopping it waits for the read in flight, and the stream is never suspended, reconfigured
+ * or closed while it is read. A buffer read just before a stop reaches the IO thread after it and is
+ * dropped there (post_recorded). */
+static void reader_func(void *userdata) {
+    struct userdata *u = userdata;
+    pa_memchunk chunk;
+    unsigned long wait_ms;
+    int started;
+
+    if (u->core->realtime_scheduling)
+#if PA_CHECK_VERSION(13,0,0)
+        pa_thread_make_realtime(u->core->realtime_priority);
+#else
+        pa_make_realtime(u->core->realtime_priority);
+#endif
+
+    pa_mutex_lock(u->reader_mutex);
+    for (;;) {
+        while (!pa_atomic_load(&u->reader_run) && !u->reader_quit)
+            pa_cond_wait(u->reader_cond, u->reader_mutex);
+        if (u->reader_quit)
+            break;
+        wait_ms = reader_read(u, &chunk);
+        started = pa_atomic_load(&u->reader_start_count);
+        /* posted and waited without the mutex: a waiting reader_stop() gets it now */
+        pa_mutex_unlock(u->reader_mutex);
+        if (chunk.memblock) {
+            pa_asyncmsgq_post(u->thread_mq.inq, PA_MSGOBJECT(u->source), SOURCE_MESSAGE_RECORDED, NULL, started, &chunk, NULL);
+            pa_memblock_unref(chunk.memblock);
+        }
+        if (wait_ms)
+            pa_msleep(wait_ms);
+        pa_mutex_lock(u->reader_mutex);
+    }
+    pa_mutex_unlock(u->reader_mutex);
+}
+
+/* Called from IO context */
+static void reader_start(struct userdata *u) {
+    pa_mutex_lock(u->reader_mutex);
+    pa_atomic_inc(&u->reader_start_count);
+    pa_atomic_store(&u->reader_run, 1);
+    pa_cond_signal(u->reader_cond, false);
+    pa_mutex_unlock(u->reader_mutex);
+}
+
+/* Called from IO context: returns once no read is in flight. */
+static void reader_stop(struct userdata *u) {
+    pa_atomic_store(&u->reader_run, 0);
+    pa_mutex_lock(u->reader_mutex);
+    pa_mutex_unlock(u->reader_mutex);
+}
+
+/* Called from IO context. started: the reader's start the buffer was read in. */
+static void post_recorded(struct userdata *u, pa_memchunk *chunk, int64_t started) {
+    /* a buffer read before the source was suspended or reconfigured (its format may have changed);
+     * no lock here: the reader holds reader_mutex through each read */
+    if (started != pa_atomic_load(&u->reader_start_count) || !PA_SOURCE_IS_OPENED(u->source->thread_info.state))
+        return;
 
     if (u->resampler) {
         pa_memchunk rchunk;
 
-        pa_resampler_run(u->resampler, &chunk, &rchunk);
+        pa_resampler_run(u->resampler, chunk, &rchunk);
 
         if (rchunk.length > 0)
             pa_source_post(u->source, &rchunk);
         if (rchunk.memblock)
             pa_memblock_unref(rchunk.memblock);
 
-        goto end;
+        return;
     }
 
-    if (chunk.length > 0)
-        pa_source_post(u->source, &chunk);
+    pa_source_post(u->source, chunk);
+}
 
-end:
-    pa_memblock_unref(chunk.memblock);
+/* Called from IO context */
+static int source_process_msg(pa_msgobject *o, int code, void *data, int64_t offset, pa_memchunk *chunk) {
+    struct userdata *u = PA_SOURCE(o)->userdata;
 
-    return 0;
+    if (code == SOURCE_MESSAGE_RECORDED) {
+        post_recorded(u, chunk, offset);
+        return 0;
+    }
+
+    return pa_source_process_msg(o, code, data, offset, chunk);
 }
 
 static void thread_func(void *userdata) {
@@ -176,17 +273,12 @@ static void thread_func(void *userdata) {
 
     u->timestamp = pa_rtclock_now();
 
+    pa_rtpoll_set_timer_disabled(u->rtpoll);
+
     for (;;) {
         int ret;
 
-        if (PA_SOURCE_IS_OPENED(u->source->thread_info.state)) {
-            thread_read(u);
-
-            pa_rtpoll_set_timer_absolute(u->rtpoll, u->timestamp);
-        } else
-            pa_rtpoll_set_timer_disabled(u->rtpoll);
-
-        /* Sleep */
+        /* Sleep: the reader thread's buffers come as messages */
         if ((ret = pa_rtpoll_run(u->rtpoll)) < 0)
             goto fail;
 
@@ -249,8 +341,11 @@ static int source_set_state_in_io_thread_cb(pa_source *s, pa_source_state_t new_
     switch (new_state) {
         case PA_SOURCE_SUSPENDED:
             if (PA_SOURCE_IS_OPENED(u->source->thread_info.state)) {
-                if ((r = suspend(u)) < 0)
+                reader_stop(u);
+                if ((r = suspend(u)) < 0) {
+                    reader_start(u);
                     return r;
+                }
             }
 
             break;
@@ -262,9 +357,12 @@ static int source_set_state_in_io_thread_cb(pa_source *s, pa_source_state_t new_
                 unsuspend(u);
                 u->timestamp = pa_rtclock_now();
             }
+            if (!PA_SOURCE_IS_OPENED(u->source->thread_info.state))
+                reader_start(u);
             break;
 
         case PA_SOURCE_UNLINKED:
+            reader_stop(u);
             /* Suspending since some implementations do not want to free running stream. */
             suspend(u);
             break;
@@ -574,6 +672,8 @@ pa_source *pa_droid_source_new(pa_module *m,
     }
 
     u = pa_xnew0(struct userdata, 1);
+    u->reader_mutex = pa_mutex_new(false, true);
+    u->reader_cond = pa_cond_new();
     u->stream_valid = true;
     u->core = m->core;
     u->module = m;
@@ -644,7 +744,7 @@ pa_source *pa_droid_source_new(pa_module *m,
 
     u->source->userdata = u;
 
-    u->source->parent.process_msg = pa_source_process_msg;
+    u->source->parent.process_msg = source_process_msg;
     u->source->set_state_in_io_thread = source_set_state_in_io_thread_cb;
 
     source_set_mute_control(u);
@@ -658,6 +758,11 @@ pa_source *pa_droid_source_new(pa_module *m,
     pa_source_set_max_rewind(u->source, 0);
 
     thread_name = pa_sprintf_malloc("droid-source-%s", module_id);
+    if (!(u->reader = pa_thread_new("droid-source-rd", reader_func, u))) {
+        pa_log("Failed to create the reader thread.");
+        goto fail;
+    }
+
     if (!(u->thread = pa_thread_new(thread_name, thread_func, u))) {
         pa_log("Failed to create thread.");
         goto fail;
@@ -713,6 +818,15 @@ static void userdata_free(struct userdata *u) {
     if (u->source)
         pa_source_unlink(u->source);
 
+    if (u->reader) {
+        pa_atomic_store(&u->reader_run, 0);
+        pa_mutex_lock(u->reader_mutex);
+        u->reader_quit = true;
+        pa_cond_signal(u->reader_cond, false);
+        pa_mutex_unlock(u->reader_mutex);
+        pa_thread_free(u->reader);
+    }
+
     if (u->thread) {
         pa_asyncmsgq_send(u->thread_mq.inq, NULL, PA_MESSAGE_SHUTDOWN, NULL, 0, NULL);
         pa_thread_free(u->thread);
@@ -731,6 +845,11 @@ static void userdata_free(struct userdata *u) {
 
     if (u->hw_module)
         pa_droid_hw_module_unref(u->hw_module);
+
+    if (u->reader_cond)
+        pa_cond_free(u->reader_cond);
+    if (u->reader_mutex)
+        pa_mutex_free(u->reader_mutex);
 
     pa_xfree(u);
 }
